@@ -1,0 +1,11 @@
+type,bui,mode,segments
+AR,10100,1 on+connected,21
+AR,10101,2 hovering,21
+AR,10110,3 flying,21
+AR,10111,4 flying+video,18
+Background,00000,off,41
+Bebop,10000,1 on+connected,21
+Bebop,10001,2 hovering,21
+Bebop,10010,3 flying,21
+Bebop,10011,4 flying+video,21
+Phantom,11000,1 on+connected,21
