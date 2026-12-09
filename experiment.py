@@ -1,3 +1,4 @@
+import sys
 import numpy as np, pandas as pd, matplotlib.pyplot as plt
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
@@ -7,6 +8,7 @@ from sklearn.model_selection import StratifiedGroupKFold, StratifiedKFold
 from sklearn.metrics import balanced_accuracy_score, ConfusionMatrixDisplay
 from features import build, SNRS
 from data import HERE
+from stats import summarize
 
 OUT, PL = HERE / "results", HERE / "plots" / "exp"
 OUT.mkdir(exist_ok=True); PL.mkdir(parents=True, exist_ok=True)
@@ -20,42 +22,43 @@ FSETS = ["bands", "spec", "time", "spec+time", "all"]
 
 def cv(X, y, g, model, grouped):
     sp = StratifiedGroupKFold(K, shuffle=True, random_state=0) if grouped else StratifiedKFold(K, shuffle=True, random_state=0)
-    p, fold = np.empty(len(y), object), np.zeros(len(y), int)
+    cls, P, fold = np.unique(y), np.zeros((len(y), len(np.unique(y)))), np.zeros(len(y), int)
     for i, (tr, te) in enumerate(sp.split(X, y, g)):
-        p[te] = MODELS[model]().fit(X[tr], y[tr]).predict(X[te]); fold[te] = i
-    return p, fold
+        m = MODELS[model]().fit(X[tr], y[tr]); assert list(m.classes_) == list(cls)
+        P[te] = m.predict_proba(X[te]); fold[te] = i
+    return cls, P, fold
 
 
 oof = []
-for snr in SNRS:
+for snr in ([] if "reuse" in sys.argv else SNRS):
     meta, F, _ = build(snr)
     for task, (sel, col) in TASKS.items():
         idx = sel(meta); y = meta.loc[idx, col].astype(str).to_numpy(); g = meta.loc[idx, "sid"].to_numpy()
         for fs in FSETS:
             for model in MODELS:
                 for grouped in ([True, False] if snr == "clean" else [True]):
-                    p, fold = cv(F[fs][idx], y, g, model, grouped)
+                    cls, P, fold = cv(F[fs][idx], y, g, model, grouped); p = cls[P.argmax(1)]
                     oof.append(pd.DataFrame(dict(snr=str(snr), task=task, fset=fs, model=model, split="segment" if grouped else "window",
-                                                 sid=g, win=meta.loc[idx, "win"].to_numpy(), fold=fold, y=y, pred=p)))
+                                                 sid=g, win=meta.loc[idx, "win"].to_numpy(), fold=fold, y=y, pred=p, **{f"p_{c}": P[:, k] for k, c in enumerate(cls)})))
                     print(snr, task, fs, model, oof[-1].split[0], round(balanced_accuracy_score(y, p), 3), flush=True)
-oof = pd.concat(oof, ignore_index=True)
-oof.to_csv(OUT / "oof.csv.gz", index=False)
+if oof:
+    oof = pd.concat(oof, ignore_index=True); oof.to_csv(OUT / "oof.csv.gz", index=False)
+else:
+    oof = pd.read_csv(OUT / "oof.csv.gz", dtype={"snr": str, "y": str, "pred": str, "sid": str})
 
-key = ["snr", "task", "fset", "model", "split"]
-seg = oof.groupby(key + ["sid"]).agg(y=("y", "first"), pred=("pred", lambda s: s.mode()[0])).reset_index()
-summ = oof.groupby(key).apply(lambda d: balanced_accuracy_score(d.y, d.pred)).rename("bacc_window").to_frame()
-summ["bacc_segment"] = seg.groupby(key).apply(lambda d: balanced_accuracy_score(d.y, d.pred))
-summ = summ.reset_index(); summ.to_csv(OUT / "summary.csv", index=False)
-print(summ[summ.snr == "clean"].pivot_table(index=["task", "fset"], columns=["model", "split"], values="bacc_window").round(3).to_string())
+summ = summarize(oof); summ.to_csv(OUT / "summary.csv", index=False)
+print(summ[summ.snr == "clean"].pivot_table(index=["task", "fset"], columns=["model", "split"], values=["bacc_window", "bacc_segment"]).round(3).to_string())
+print(summ[(summ.task == "detection") & (summ.split == "segment")].pivot_table(index=["fset", "model"], columns="snr", values="auc_segment").round(3).to_string())
 
 order = [s for s in map(str, SNRS) if s != "clean"]
-fig, ax = plt.subplots(1, 3, figsize=(16, 4.5), sharey=True)
-for a, task in zip(ax, TASKS):
-    for fs in FSETS:
-        d = summ[(summ.task == task) & (summ.fset == fs) & (summ.model == "rf") & (summ.split == "segment")].set_index("snr").bacc_window
-        a.plot([int(s) for s in order], d[order].to_numpy(), "o-", label=fs); a.axhline(d["clean"], ls=":", c=a.lines[-1].get_color())
-    a.set_title(f"{task}: RF, segment-wise CV"); a.set_xlabel("SNR, dB"); a.invert_xaxis(); a.grid(alpha=0.3)
-ax[0].set_ylabel("balanced accuracy (windows)"); ax[0].legend()
+fig, ax = plt.subplots(2, 3, figsize=(16, 9), sharey=True)
+for i, col in enumerate(["bacc_window", "bacc_segment"]):
+    for a, task in zip(ax[i], TASKS):
+        for fs in FSETS:
+            d = summ[(summ.task == task) & (summ.fset == fs) & (summ.model == "rf") & (summ.split == "segment")].set_index("snr")[col]
+            a.plot([int(s) for s in order], d[order].to_numpy(), "o-", label=fs); a.axhline(d["clean"], ls=":", c=a.lines[-1].get_color())
+        a.set_title(f"{task}: RF, {col}"); a.set_xlabel("SNR, dB"); a.invert_xaxis(); a.grid(alpha=0.3)
+ax[0, 0].set_ylabel("balanced accuracy"); ax[1, 0].set_ylabel("balanced accuracy"); ax[0, 0].legend()
 fig.tight_layout(); fig.savefig(PL / "snr_curves.png", dpi=130); plt.close(fig)
 
 fig, ax = plt.subplots(2, 3, figsize=(18, 11))
